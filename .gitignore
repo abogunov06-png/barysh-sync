@@ -1,0 +1,12 @@
+config.ini
+*.db
+*.db-wal
+*.db-shm
+*.gz
+*.log
+*.lock
+pull.state
+out/
+restore/
+__pycache__/
+*.bat

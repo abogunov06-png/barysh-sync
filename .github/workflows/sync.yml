@@ -1,0 +1,81 @@
+# Barysh Sync в облаке: снимок аукциона Blizzard → история (barysh.db) → Live.lua для аддона.
+# База и Live.lua хранятся как файлы релиза «data» этого репозитория; ПК забирает Live.lua (sync.py --pull / --loop).
+name: Barysh Sync
+
+on:
+  schedule:
+    # Blizzard обновляет снимок раз в час (сейчас около :38). Запуски GitHub часто опаздывают на 5–20 мин,
+    # поэтому проверяем трижды в час; если нового снимка нет, проход занимает секунды.
+    # Для ПРИВАТНОГО репозитория (2000 бесплатных минут в месяц) оставьте одну строку: "50 * * * *".
+    - cron: "5,25,45 * * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: barysh-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TZ: America/New_York          # часовой пояс ПК: от него считаются «часы суток» в статистике
+      BNET_CLIENT_ID: ${{ secrets.BNET_CLIENT_ID }}
+      BNET_CLIENT_SECRET: ${{ secrets.BNET_CLIENT_SECRET }}
+      BARYSH_HOUSES: "111,114,117"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Релиз data (создать при первом запуске)
+        run: |
+          gh release view data >/dev/null 2>&1 || \
+            gh release create data --title "Barysh data" --notes "Автоматически: база истории и Live.lua. Не удалять."
+
+      - name: Восстановить базу
+        run: |
+          set -e
+          for name in barysh.db.gz barysh-next.db.gz; do
+            if gh release download data -p "$name" -D restore --clobber 2>/dev/null; then
+              gunzip -c "restore/$name" > barysh.db && echo "база: $name ($(du -h barysh.db | cut -f1))" && break
+            fi
+          done
+          [ -f barysh.db ] || echo "базы ещё нет — начинаю с нуля"
+
+      - name: Скан
+        run: python sync.py --cloud
+
+      - name: Выгрузить базу и Live.lua
+        run: |
+          set -e
+          if [ ! -f out/changed ]; then echo "нового снимка нет — ничего не выгружаю"; exit 0; fi
+          python - <<'EOF'
+          import sqlite3; db = sqlite3.connect("barysh.db"); db.execute("PRAGMA wal_checkpoint(TRUNCATE)"); db.close()
+          EOF
+          gzip -9 -c barysh.db > barysh-next.db.gz
+          gzip -9 -c out/Data/Live.lua > Live.lua.gz
+          # база: сначала новая копия под временным именем, потом замена — сбой посередине не теряет историю
+          gh release upload data barysh-next.db.gz --clobber
+          repo="${GITHUB_REPOSITORY}"
+          old=$(gh api "repos/$repo/releases/tags/data" --jq '.assets[] | select(.name=="barysh.db.gz") | .id')
+          [ -n "$old" ] && gh api -X DELETE "repos/$repo/releases/assets/$old"
+          new=$(gh api "repos/$repo/releases/tags/data" --jq '.assets[] | select(.name=="barysh-next.db.gz") | .id')
+          gh api -X PATCH "repos/$repo/releases/assets/$new" -f name=barysh.db.gz >/dev/null
+          gh release upload data Live.lua.gz --clobber
+          ls -la barysh-next.db.gz Live.lua.gz
+
+      - name: Не дать GitHub отключить расписание (60 дней без коммитов)
+        if: github.event_name == 'schedule'
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 45 * 86400 )) ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "keepalive"
+            git push
+          fi
