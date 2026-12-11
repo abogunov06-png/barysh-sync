@@ -53,7 +53,15 @@ jobs:
       - name: Выгрузить базу и Live.lua
         run: |
           set -e
-          if [ ! -f out/changed ]; then echo "нового снимка нет — ничего не выгружаю"; exit 0; fi
+          if [ ! -f out/changed ]; then
+            if gh release view data --json assets --jq '.assets[].name' | grep -qx "Live.lua.gz"; then
+              echo "нового снимка нет — ничего не выгружаю"; exit 0
+            fi
+            echo "нового снимка нет, но Live.lua в облаке ещё нет — выгружаю только его"
+            gzip -9 -c out/Data/Live.lua > Live.lua.gz
+            gh release upload data Live.lua.gz --clobber
+            exit 0
+          fi
           python - <<'EOF'
           import sqlite3; db = sqlite3.connect("barysh.db"); db.execute("PRAGMA wal_checkpoint(TRUNCATE)"); db.close()
           EOF
