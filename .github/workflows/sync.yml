@@ -27,6 +27,8 @@ jobs:
       BNET_CLIENT_ID: ${{ secrets.BNET_CLIENT_ID }}
       BNET_CLIENT_SECRET: ${{ secrets.BNET_CLIENT_SECRET }}
       BARYSH_HOUSES: "111,114,117"
+      # срок токена GitHub в задании cron-job.org: за 14 дней аддон начнёт напоминать в игре
+      CRON_TOKEN_EXPIRES: "2027-12-11"
     steps:
       - uses: actions/checkout@v4
         with:

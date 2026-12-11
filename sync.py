@@ -68,6 +68,8 @@ def load_cloud_config():
         "addon_dir": os.path.join(HERE, "out"),
         "export_days": int(os.environ.get("BARYSH_EXPORT_DAYS", "14")),
         "loop_minutes": 10,
+        # когда истекает токен GitHub в задании cron-job.org (ГГГГ-ММ-ДД): аддон заранее напомнит в игре
+        "cron_exp": os.environ.get("CRON_TOKEN_EXPIRES", "").strip(),
     }
     if not c["client_id"] or not c["client_secret"]:
         sys.exit("Не заданы секреты BNET_CLIENT_ID и BNET_CLIENT_SECRET (Settings → Secrets and variables → Actions)")
@@ -416,12 +418,22 @@ def house_key(cfg, house):
     return f"{cfg['region'].upper()}-{rules}-{faction}"
 
 
+def cron_exp_field(cfg):
+    s = cfg.get("cron_exp")
+    if not s:
+        return ""
+    try:
+        return f" cronExp = {int(time.mktime(time.strptime(s, '%Y-%m-%d')))},"
+    except ValueError:
+        return ""
+
+
 def export(db, cfg):
     path = os.path.join(cfg["addon_dir"], "Data", "Live.lua")
     today = int(time.time()) // 86400
     since = today - cfg["export_days"]
     out = ["-- Barysh: данные из API Blizzard. Создано Barysh Sync, не редактировать вручную.",
-           f"BaryshLive = {{ generated = {int(time.time())}, source = \"Blizzard API\", houses = {{"]
+           f"BaryshLive = {{ generated = {int(time.time())}, source = \"Blizzard API\",{cron_exp_field(cfg)} houses = {{"]
     for house in cfg["houses"]:
         if house not in HOUSES:
             continue
