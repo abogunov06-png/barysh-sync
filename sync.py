@@ -46,11 +46,19 @@ MAX_GAP = 12 * 3600          # продажи меряем только межд
 HOUR_GAP = 2 * 3600 + 900    # по часам суток пишем только интервалы до ~2 ч: после сна/пропуска час продажи неизвестен
 MV_DAYS = 14
 KEEP_DAYS = 60
+# Почасовая история цен (для графика 24 ч / 7 дн.): только для этих домов и самых оборотных предметов,
+# чтобы база и Live.lua не разрастались. Меняется переменной BARYSH_HIST_HOUSES или [export] hist_houses.
+HIST_HOUSES = {111}
+PH_TOP = 2500          # сколько предметов с почасовой историей отдавать в аддон (по обороту за 7 дней)
+PH_HOURS = 7 * 24
 
 
 def log(msg):
     line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except (UnicodeEncodeError, OSError, AttributeError):   # консоль без нужной кодировки или без окна
+        pass
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
@@ -58,6 +66,13 @@ def log(msg):
 # ---------------------------------------------------------------------------
 # Настройки
 # ---------------------------------------------------------------------------
+def set_hist_houses(s):
+    global HIST_HOUSES
+    v = {int(x) for x in s.replace(" ", "").split(",") if x.isdigit()}
+    if v:
+        HIST_HOUSES = v
+
+
 def load_cloud_config():
     """GitHub Actions: ключи — из секретов репозитория (переменные окружения), результат — в out/."""
     c = {
@@ -71,6 +86,7 @@ def load_cloud_config():
         # когда истекает токен GitHub в задании cron-job.org (ГГГГ-ММ-ДД): аддон заранее напомнит в игре
         "cron_exp": os.environ.get("CRON_TOKEN_EXPIRES", "").strip(),
     }
+    set_hist_houses(os.environ.get("BARYSH_HIST_HOUSES", ""))
     if not c["client_id"] or not c["client_secret"]:
         sys.exit("Не заданы секреты BNET_CLIENT_ID и BNET_CLIENT_SECRET (Settings → Secrets and variables → Actions)")
     return c
@@ -90,6 +106,7 @@ def load_config(need_keys=True):
         "export_days": cfg.getint("export", "days", fallback=14),
         "loop_minutes": cfg.getint("export", "loop_minutes", fallback=10),
     }
+    set_hist_houses(cfg.get("export", "hist_houses", fallback=""))
     if need_keys and not c["repo"] and (not c["client_id"] or not c["client_secret"]):
         sys.exit("В config.ini не заполнены client_id и client_secret")
     if not c["addon_dir"]:
@@ -162,6 +179,10 @@ CREATE TABLE IF NOT EXISTS hobs(house INTEGER, hidx INTEGER, sec INTEGER, PRIMAR
 -- через сколько после выставления лоты продаются: до 2 ч, 2–8 ч, дольше; exp — истекли непроданными
 CREATE TABLE IF NOT EXISTS tts(house INTEGER, item INTEGER, hidx INTEGER, b2 INTEGER, b8 INTEGER, b24 INTEGER, exp INTEGER,
     PRIMARY KEY(house, item, hidx));
+-- почасовая история цены: hidx = час UTC (ts // 3600); amin — самый дешёвый лот, rmin — «реальный минимум»
+-- (цена, по которой можно купить 5% выставленного, но не меньше половины первых 10 шт.), qty — выставлено
+CREATE TABLE IF NOT EXISTS ph(house INTEGER, item INTEGER, hidx INTEGER, amin INTEGER, rmin INTEGER, qty INTEGER,
+    PRIMARY KEY(house, item, hidx)) WITHOUT ROWID;
 """
 HOUR_KEEP = 8 * 24     # продажи по часам храним 8 суток
 
@@ -208,6 +229,26 @@ def snapshot(listings):
                 break
             depth.append([p, q])
     return listings[0][0], med, total, len(listings), ";".join(f"{p}:{q}" for p, q in depth)
+
+
+def sig3(v):
+    """Округлить цену до 3 значащих цифр: графику медь не нужна, а одинаковые часы сжимаются в «=»."""
+    if v is None or v < 1000:
+        return v
+    k = 10 ** (len(str(int(v))) - 3)
+    return int(round(v / k) * k)
+
+
+def real_min(lst, total):
+    """lst отсортирован по цене. Цена, по которой набирается 5% выставленного (но не меньше половины первых 10 шт.):
+    одиночный дешёвый лот её не сбивает."""
+    need = max(-(-total * 5 // 100), -(-min(total, 10) // 2), 1)
+    acc = 0
+    for p, q in lst:
+        acc += q
+        if acc >= need:
+            return p
+    return lst[-1][0]
 
 
 def market_value(rows, today):
@@ -339,11 +380,15 @@ def process_house(db, house, data_items, data_comm, ts):
             tt.setdefault(item, [0, 0, 0, 0])[b] += 1
 
     ratios, turnover = [], 0.0
-    day_rows, cur_rows, prof_rows = [], [], []
+    day_rows, cur_rows, prof_rows, ph_rows = [], [], [], []
+    keep_ph = house in HIST_HOUSES
+    ph_h = ts // 3600
     seen = set()
     for item, lst in listings.items():
         seen.add(item)
-        mn, med, qty, n, dp = snapshot(lst)
+        mn, med, qty, n, dp = snapshot(lst)    # snapshot() сортирует lst по цене
+        if keep_ph:
+            ph_rows.append((house, item, ph_h, mn, real_min(lst, qty), qty))
         rows = sorted(hist.get(item, []))
         mv = market_value(rows, day) if rows else None
         if mv:
@@ -392,6 +437,11 @@ def process_house(db, house, data_items, data_comm, ts):
         old = local_hidx(ts) - HOUR_KEEP
         for tbl in ("hs", "hobs", "tts"):
             db.execute(f"DELETE FROM {tbl} WHERE house=? AND hidx<?", (house, old))
+        if keep_ph:
+            # распроданные целиком в этот час: цены нет, количество 0
+            ph_rows.extend((house, item, ph_h, None, None, 0) for item in sold if item not in seen)
+            db.executemany("INSERT OR REPLACE INTO ph VALUES(?,?,?,?,?,?)", ph_rows)
+        db.execute("DELETE FROM ph WHERE house=? AND hidx<?", (house, ph_h - HOUR_KEEP))
         ratios.sort()
         idx = ratios[(len(ratios) - 1) // 2] if ratios else None
         db.execute("INSERT OR REPLACE INTO scans VALUES(?,?,?,?,?,?)",
@@ -426,6 +476,45 @@ def cron_exp_field(cfg):
         return f" cronExp = {int(time.mktime(time.strptime(s, '%Y-%m-%d')))},"
     except ValueError:
         return ""
+
+
+def export_ph(db, house, now):
+    """Почасовая история для аддона: {item: 'h0;e;e;...'}. h0 — час UTC первой записи, дальше по часу подряд:
+    'amin,rmin,qty' (rmin пуст, если равен amin), '=' — как в прошлом часе, пусто — снимка не было.
+    Только PH_TOP самых оборотных за 7 дней предметов."""
+    if house not in HIST_HOUSES:
+        return {}
+    today = now // 86400
+    top = [r[0] for r in db.execute(
+        "SELECT item FROM days WHERE house=? AND day>? AND obs>0 GROUP BY item "
+        "HAVING SUM(sold)>0 ORDER BY SUM(sold) * AVG(medsum / obs) DESC LIMIT ?", (house, today - 7, PH_TOP))]
+    if not top:
+        return {}
+    keep = set(top)
+    h_now = now // 3600
+    first = h_now - PH_HOURS + 1
+    rows = {}
+    for item, h, a, r, q in db.execute("SELECT item, hidx, amin, rmin, qty FROM ph WHERE house=? AND hidx>=?",
+                                       (house, first)):
+        if item in keep:
+            rows.setdefault(item, {})[h] = (sig3(a), sig3(r), q)
+    out = {}
+    for item, hm in rows.items():
+        h0, h1 = min(hm), max(hm)
+        parts, prev = [str(h0)], None
+        for h in range(h0, h1 + 1):
+            v = hm.get(h)
+            if v is None:
+                parts.append("")
+                prev = None
+            elif v == prev:
+                parts.append("=")
+            else:
+                a, r, q = v
+                parts.append(f"{a if a is not None else ''},{r if r is not None and r != a else ''},{q}")
+                prev = v
+        out[item] = ";".join(parts)
+    return out
 
 
 def export(db, cfg):
@@ -476,8 +565,9 @@ def export(db, cfg):
                     "SELECT item, SUM(b2), SUM(b8), SUM(b24), SUM(exp) FROM tts WHERE house=? AND hidx>? GROUP BY item",
                     (house, now_h - 24 * period)):
                 ttsum.setdefault(item, {})[period] = (b2, b8, b24, ex)
+        ph = export_ph(db, house, int(time.time()))
         out.append("items = {")
-        for item in sorted(set(days) | set(cur) | set(hours) | set(ttsum)):
+        for item in sorted(set(days) | set(cur) | set(hours) | set(ttsum) | set(ph)):
             parts = []
             if item in days:
                 parts.append('d="' + ";".join(days[item]) + '"')
@@ -495,6 +585,8 @@ def export(db, cfg):
                 parts.append(f'h{period}="{",".join(map(str, s))}|{",".join(map(str, avg))}"')
             for period, v in ttsum.get(item, {}).items():
                 parts.append(f't{period}="{",".join(str(int(x or 0)) for x in v)}"')
+            if item in ph:
+                parts.append(f'ph="{ph[item]}"')
             out.append(f"[{item}]={{{','.join(parts)}}},")
         out.append("}},")
     out.append("}}")
@@ -576,7 +668,123 @@ def pull(cfg):
     gen = re.search(rb"generated = (\d+)", data[:400])
     when = time.strftime("%d.%m %H:%M", time.localtime(int(gen.group(1)))) if gen else "?"
     log(f"из облака получен Live.lua ({len(data) / 1e6:.1f} МБ, создан {when}) → {path}")
+    try:
+        check_watch(cfg, data)
+    except Exception as e:   # слежка не должна ломать загрузку
+        log(f"слежка: ошибка {e!r}")
     return True
+
+
+# ---------------------------------------------------------------------------
+# Слежка за ценами: [watch] в config.ini, например
+#   9264 = 1з74с Эликсир силы тьмы
+# Когда самая низкая цена на аукционе поднимается до цели, Windows показывает уведомление.
+# ---------------------------------------------------------------------------
+WATCH_STATE = os.path.join(HERE, "watch.state")
+WATCH_DROP = 0.05   # о падении сообщать, когда цена ушла на 5% ниже прошлого сообщённого минимума
+
+
+def parse_money(s):
+    s = s.strip().lower().replace(" ", "")
+    if s.isdigit():
+        return int(s)
+    total, found = 0, False
+    for units, mult in ((("з", "g"), 10000), (("с", "s"), 100), (("м", "c"), 1)):
+        for u in units:
+            m = re.search(r"(\d+)" + u, s)
+            if m:
+                total += int(m.group(1)) * mult
+                found = True
+                break
+    return total if found else None
+
+
+def money_text(c):
+    g, s, m = c // 10000, c // 100 % 100, c % 100
+    return f"{g}з {s:02d}с" if g else (f"{s}с {m:02d}м" if s else f"{m}м")
+
+
+def load_watch():
+    cfg = configparser.ConfigParser()
+    cfg.read(os.path.join(HERE, "config.ini"), encoding="utf-8")
+    out = {}
+    if cfg.has_section("watch"):
+        for key, val in cfg.items("watch"):
+            if not key.isdigit():
+                continue
+            parts = val.split(None, 1)
+            target = parse_money(parts[0]) if parts else None
+            if target:
+                out[int(key)] = (target, parts[1].strip() if len(parts) > 1 else f"#{key}")
+    return out
+
+
+def notify(text):
+    """Всплывающее уведомление Windows без сторонних программ (через PowerShell)."""
+    if os.name != "nt":
+        return
+    import subprocess
+    ps = ("Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; "
+          "$n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; "
+          "$n.Visible = $true; $n.ShowBalloonTip(20000, 'Barysh', $env:BARYSH_MSG, 'Info'); "
+          "Start-Sleep -Seconds 21; $n.Dispose()")
+    try:
+        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+                         env=dict(os.environ, BARYSH_MSG=text), creationflags=0x08000000)
+    except OSError as e:
+        log(f"уведомление не показано: {e!r}")
+
+
+def check_watch(cfg, data=None, house_label="EU-normal-Alliance"):
+    """Сверить цены из Live.lua с целями [watch]. Возвращает строки состояния; при пересечении цели — уведомление."""
+    watch = load_watch()
+    if not watch:
+        return []
+    if data is None:
+        path = os.path.join(cfg["addon_dir"], "Data", "Live.lua")
+        if not os.path.exists(path):
+            return []
+        data = open(path, "rb").read()
+    text = data.decode("utf-8", "replace")
+    i = text.find(f'["{house_label}"]')
+    if i < 0:
+        return []
+    j = text.find('["EU-', i + 10)
+    sect = text[i:j if j > 0 else len(text)]
+    try:
+        state = json.load(open(WATCH_STATE, encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    lines, alerts = [], []
+    for item, (target, name) in watch.items():
+        m = re.search(r"\n\[%d\]=\{[^\n]*?c=\{(\d+),(\d+),(\d+),(\d+),(\d+)\}" % item, sect)
+        if not m:
+            lines.append(f"{name}: нет на аукционе")
+            continue
+        mn, qty = int(m.group(2)), int(m.group(4))
+        prev = state.get(str(item), {})
+        above = qty > 0 and mn >= target
+        arrow = ""
+        if prev.get("min"):
+            arrow = " ↑" if mn > prev["min"] else (" ↓" if mn < prev["min"] else " =")
+        lines.append(f"{name}: от {money_text(mn)}{arrow}, {qty} шт. (цель {money_text(target)})")
+        if above and not prev.get("above"):
+            alerts.append(f"{name} отскочил: от {money_text(mn)} (цель {money_text(target)})")
+        # падение: новый минимум на 5% ниже прошлого, о котором уже сообщали (первый замер — точка отсчёта)
+        low = prev.get("low") or mn
+        if mn >= low * 1.10:   # цена заметно отросла — следующее падение считаем от нового уровня
+            low = mn
+        if qty > 0 and mn <= low * (1 - WATCH_DROP):
+            alerts.append(f"{name} падает: от {money_text(mn)} (было {money_text(low)}, цель {money_text(target)})")
+            low = mn
+        state[str(item)] = {"min": mn, "above": above, "low": low}
+    with open(WATCH_STATE, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    for ln in lines:
+        log("слежу: " + ln)
+    if alerts:
+        notify("\n".join(alerts))
+    return lines
 
 
 def show_stats():
@@ -598,6 +806,12 @@ def main():
             open(os.path.join(cfg["addon_dir"], "changed"), "w").close()
         return
     cfg = load_config()
+    if "--watch" in sys.argv:   # показать состояние слежки по текущему Live.lua
+        for ln in check_watch(cfg) or ["в config.ini нет раздела [watch]"]:
+            print(ln)
+        if "--test-notify" in sys.argv:
+            notify("Barysh: проверка уведомления")
+        return
     if "--pull" in sys.argv:
         if not cfg["repo"]:
             sys.exit("В config.ini не заполнен [cloud] repo")
